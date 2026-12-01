@@ -10,9 +10,14 @@ import { planDeadlines, remainingPlanIntents } from "@/lib/plan";
 import { ownerApprovalPayload } from "@/lib/owner-approval";
 import { approveProposalWithEnrollment, hashProposal } from "@/lib/passkey";
 
+class PaymentApprovalRequired extends Error {}
+
 async function post(url: string, body: unknown): Promise<Record<string, unknown>> {
   const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const result = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (response.status === 409 && result.code === "payment_approval_required" && typeof result.error === "string") {
+    throw new PaymentApprovalRequired(result.error);
+  }
   if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : `Request failed (${response.status}).`);
   return result;
 }
@@ -107,7 +112,7 @@ export function describeOwnerAction(action: OwnerAction): { title: string; detai
 
 /** Lets the owner's own wallet sign an action Cipher prepared. The server never sees a key. */
 export function OwnerActionCard({ action, onDone }: { action: OwnerAction; onDone: () => void }) {
-  const [state, setState] = useState<"idle" | "passkey" | "signing" | "sending" | "retry" | "done" | "cancelled">("idle");
+  const [state, setState] = useState<"idle" | "passkey" | "signing" | "sending" | "retry" | "reauthorize" | "done" | "cancelled">("idle");
   const [digest, setDigest] = useState<string | null>(null);
   /** For a top-up payment: the owner transaction that topped up the vault and approved the payment. */
   const [approvedTx, setApprovedTx] = useState<string | null>(null);
@@ -125,9 +130,21 @@ export function OwnerActionCard({ action, onDone }: { action: OwnerAction; onDon
       setState("done");
     } catch (reason) {
       setError({ message: message(reason), signIn: false });
-      setState("retry");
+      setState(reason instanceof PaymentApprovalRequired ? "reauthorize" : "retry");
     }
     onDone();
+  }
+
+  async function approvePaymentAgain(ownerDigest: string) {
+    setState("sending");
+    setError(null);
+    try {
+      const { approvalId } = await approveProposalWithEnrollment(await hashProposal(ownerApprovalPayload(action)));
+      await sendApproved(ownerDigest, approvalId);
+    } catch (reason) {
+      setError({ message: message(reason), signIn: false });
+      setState("reauthorize");
+    }
   }
 
   async function sign() {
@@ -191,7 +208,7 @@ export function OwnerActionCard({ action, onDone }: { action: OwnerAction; onDon
           </a>
         </p>
       )}
-      {(state === "retry" || state === "sending") && approvedTx && (
+      {(state === "retry" || state === "reauthorize" || state === "sending") && approvedTx && (
         <p className="small muted">
           Your vault was topped up.{" "}
           <a className="receipt-link" href={explorerTxUrl(approvedTx)} target="_blank" rel="noreferrer">
@@ -210,10 +227,10 @@ export function OwnerActionCard({ action, onDone }: { action: OwnerAction; onDon
           )}
         </p>
       )}
-      {(state === "retry" || state === "sending") && approvedTx && (
+      {(state === "retry" || state === "reauthorize" || state === "sending") && approvedTx && (
         <div className="actions">
-          <button onClick={() => void sendApproved(approvedTx, null)} disabled={state === "sending"}>
-            {state === "sending" ? "Sending…" : "Check or retry payment"}
+          <button onClick={() => void (state === "reauthorize" ? approvePaymentAgain(approvedTx) : sendApproved(approvedTx, null))} disabled={state === "sending"}>
+            {state === "sending" ? "Sending…" : state === "reauthorize" ? "Approve payment again" : "Check or retry payment"}
           </button>
         </div>
       )}

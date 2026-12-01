@@ -10,6 +10,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { TransactionError } from "@mysten/sui/client";
 import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
 import { fromBase64, normalizeSuiAddress, toBase64 } from "@mysten/sui/utils";
 import { createSuiClient } from "@/lib/sui";
@@ -124,8 +125,18 @@ export async function recordCancellation(account: AccountContext, planId: string
 }
 
 /** Top-up payments whose passkey approval was already checked, and how far each got. */
-const topUps = new Map<string, { until: number; digest?: string; paid?: string }>();
+const topUps = new Map<string, {
+  until: number;
+  submission?: { digest: string; maxEpoch: bigint; checkpoint: bigint };
+  paid?: string;
+}>();
 const activeTopUps = new Set<string>();
+
+export class TopUpApprovalRequired extends Error {
+  constructor() {
+    super("Approve the payment again to send it from the vault.");
+  }
+}
 
 /**
  * Sends a payment right after the owner topped up the vault. The owner's transaction only moved
@@ -149,25 +160,38 @@ export async function sendAfterTopUp(
   activeTopUps.add(key);
   try {
     for (const [entry, value] of topUps) {
-      if (value.until <= Date.now() && !activeTopUps.has(entry) && !value.digest) topUps.delete(entry);
+      if (value.until <= Date.now() && !activeTopUps.has(entry) && !value.submission && !value.paid) topUps.delete(entry);
     }
     let payment = topUps.get(key);
     if (payment?.paid) return { digest: payment.paid, recipient, amountMist: input.amountMist };
 
     const client = createSuiClient();
-    if (payment?.digest) {
-      const digest = payment.digest;
-      const settled = await client.waitForTransaction({ digest, timeout: 5_000 }).catch(() => null);
-      if (!settled) throw new Error(`Payment status is still unknown. Check transaction ${digest} before trying again.`);
-      if (settled.$kind === "Transaction") {
+    if (payment?.submission) {
+      const { digest, maxEpoch, checkpoint } = payment.submission;
+      const ledger = await client.ledgerService.getServiceInfo({}, { abort: AbortSignal.timeout(5_000) })
+        .then(({ response }) => response, () => null);
+      // Check ledger progress before looking up the digest. A node past the expiry epoch
+      // with retained history can distinguish an absent transaction from an indexing delay.
+      const expiredWithHistory = ledger?.epoch !== undefined && ledger.epoch > maxEpoch &&
+        ledger.lowestAvailableCheckpoint !== undefined && ledger.lowestAvailableCheckpoint <= checkpoint;
+      let settled;
+      try {
+        settled = await client.getTransaction({ digest, signal: AbortSignal.timeout(5_000) });
+      } catch (error) {
+        if (!expiredWithHistory || !(error instanceof TransactionError) || error.reason !== "notFound") {
+          throw new Error(`Payment status is still unknown. Check transaction ${digest} before trying again.`);
+        }
+        payment.until = 0;
+      }
+      if (settled?.$kind === "Transaction") {
         payment.paid = digest;
         if (input.note) await saveNote(account.accountId, digest, input.note).catch(() => undefined);
         return { digest, recipient, amountMist: input.amountMist };
       }
-      // A confirmed failure is safe to retry with the original approval while it is still valid.
-      payment.digest = undefined;
+      if (settled) payment.submission = undefined;
     }
     if (!payment || payment.until <= Date.now()) {
+      if (payment && !input.approvalId) throw new TopUpApprovalRequired();
       await consumeApproval(input.approvalId ?? "", approvalHash(paymentApproval(recipient, input.amountMist)));
       payment = { until: Date.now() + 10 * 60_000 };
       topUps.set(key, payment);
@@ -184,10 +208,20 @@ export async function sendAfterTopUp(
         const text = (prepared.content as { type: string; text?: string }[] | undefined)?.find((part) => part.type === "text")?.text ?? "";
         throw new Error(friendlyRefusal(text, await labelsFor(account.accountId).catch(() => ({}))));
       }
+      const transactionBytes = fromBase64(bytes);
+      const maxEpoch = TransactionDataBuilder.fromBytes(transactionBytes).expiration?.ValidDuring?.maxEpoch;
+      if (maxEpoch == null) throw new Error("The prepared payment has no expiry epoch.");
+      const { response: ledger } = await client.ledgerService.getServiceInfo({}, { abort: AbortSignal.timeout(5_000) });
+      if (ledger.checkpointHeight === undefined) throw new Error("Could not verify the current checkpoint. Try sending again.");
+      const submission = {
+        digest: TransactionDataBuilder.getDigestFromBytes(transactionBytes),
+        maxEpoch: BigInt(maxEpoch),
+        checkpoint: ledger.checkpointHeight,
+      };
       const approvedPayment = payment;
       const paid = await signAndSubmit(mcp, bytes, `topup-${randomUUID()}`, {
-        onSubmitting: () => { approvedPayment.digest = TransactionDataBuilder.getDigestFromBytes(fromBase64(bytes)); },
-        onRefused: () => { approvedPayment.digest = undefined; },
+        onSubmitting: () => { approvedPayment.submission = submission; },
+        onRefused: () => { approvedPayment.submission = undefined; },
       });
       approvedPayment.paid = paid;
       if (input.note) await saveNote(account.accountId, paid, input.note).catch(() => undefined);

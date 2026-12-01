@@ -1,7 +1,7 @@
 import { accountErrorResponse, requireAccount } from "@/lib/server/account-context";
 import { NOTE } from "@/lib/server/account-store";
 import { rejectNonLocal } from "@/lib/server/local-only";
-import { sendAfterTopUp } from "@/lib/server/plans";
+import { sendAfterTopUp, TopUpApprovalRequired } from "@/lib/server/plans";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,6 +27,9 @@ export async function POST(request: Request) {
       await sendAfterTopUp(account, { digest, approvalId: text("approvalId"), recipient, amountMist, note: note && NOTE.test(note) ? note : null }),
     );
   } catch (error) {
+    if (error instanceof TopUpApprovalRequired) {
+      return Response.json({ error: error.message, code: "payment_approval_required" }, { status: 409 });
+    }
     return accountErrorResponse(error) ?? Response.json({ error: (error as Error).message }, { status: 400 });
   }
 }

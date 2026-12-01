@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { TransactionDataBuilder } from '@mysten/sui/transactions';
+import { TransactionError } from '@mysten/sui/client';
+import { Transaction, TransactionDataBuilder } from '@mysten/sui/transactions';
 import { loadTs } from './load-ts.mjs';
 
 const addr = (c) => `0x${c.repeat(64)}`;
@@ -21,11 +22,15 @@ test('a plan is one owner transaction: optional top-up, then one approval per pa
   assert.throws(() => plan.buildPlanTx({ ...input, recipient: '0x12' }, vault), /full address/);
 });
 
-async function setup(t, events, { connectWalletMcp, waitForTransaction, expectedApproval } = {}) {
+async function setup(t, events, { connectWalletMcp, waitForTransaction, getTransaction, getServiceInfo, expectedApproval } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'plans-'));
   process.env.SUI_ACCOUNTS_DIR = dir;
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const fakeClient = { waitForTransaction: waitForTransaction ?? (async () => ({ $kind: 'Transaction', Transaction: { events } })) };
+  const fakeClient = {
+    waitForTransaction: waitForTransaction ?? (async () => ({ $kind: 'Transaction', Transaction: { events } })),
+    getTransaction,
+    ledgerService: { getServiceInfo: async () => ({ response: getServiceInfo?.() ?? { checkpointHeight: 10n } }) },
+  };
   const store = loadTs('lib/server/account-store.ts');
   const consumed = [];
   const used = new Set();
@@ -37,7 +42,7 @@ async function setup(t, events, { connectWalletMcp, waitForTransaction, expected
     './passkey': {
       passkeyStatus: async () => ({ revoked: false }),
       consumeApproval: async (id, hash) => {
-        if (id !== 'ok' || used.has(id + hash) || (expectedApproval && hash !== expectedApproval)) throw new Error('Passkey approval is missing, expired, already used, or bound to different action data.');
+        if (!['ok', 'fresh'].includes(id) || used.has(id + hash) || (expectedApproval && hash !== expectedApproval)) throw new Error('Passkey approval is missing, expired, already used, or bound to different action data.');
         used.add(id + hash);
         consumed.push(hash);
       },
@@ -192,17 +197,31 @@ test('cancellation refresh skips settled intents and keeps live intents across p
   assert.deepEqual(cursors, [null, 'page-2']);
 });
 
+async function paymentBytes(epoch, nonce) {
+  const tx = new Transaction();
+  tx.setSender(addr('e'));
+  tx.setGasOwner(addr('e'));
+  tx.setGasBudget(1_000_000);
+  tx.setGasPrice(1_000);
+  tx.setGasPayment([]);
+  tx.setExpiration({ ValidDuring: {
+    chain: DIGEST, minEpoch: String(epoch), maxEpoch: String(epoch + 1),
+    minTimestamp: null, maxTimestamp: null, nonce,
+  } });
+  return Buffer.from(await tx.build());
+}
+
 test('overlapping retries and a lost signer response never submit a second payment', async (t) => {
-  const bytes = Buffer.from('payment bytes');
+  const bytes = await paymentBytes(1, 1);
   const paymentDigest = TransactionDataBuilder.getDigestFromBytes(bytes);
   const started = Promise.withResolvers();
   const response = Promise.withResolvers();
   let indexed = false;
   let submissions = 0;
   const { plans, account, dir } = await setup(t, [], {
-    waitForTransaction: async ({ digest }) => {
-      if (digest === DIGEST || (digest === paymentDigest && indexed)) return { $kind: 'Transaction' };
-      throw new Error('not indexed yet');
+    getTransaction: async ({ digest }) => {
+      if (digest === paymentDigest && indexed) return { $kind: 'Transaction' };
+      throw new TransactionError('notFound', digest);
     },
     connectWalletMcp: async () => ({
       close: async () => {},
@@ -237,4 +256,59 @@ test('overlapping retries and a lost signer response never submit a second payme
   assert.equal((await retry()).digest, paymentDigest);
   assert.equal((await retry()).digest, paymentDigest);
   assert.equal(submissions, 1);
+});
+
+test('an absent submission can be retried with fresh approval after its expiry epoch', async (t) => {
+  const original = await paymentBytes(1, 1);
+  const replacement = await paymentBytes(3, 2);
+  const replacementDigest = TransactionDataBuilder.getDigestFromBytes(replacement);
+  let epoch = 1n;
+  let oldestCheckpoint = 1n;
+  let lookupUnavailable = false;
+  let submissions = 0;
+  const { plans, account, dir, consumed } = await setup(t, [], {
+    getServiceInfo: () => ({ epoch, checkpointHeight: 10n, lowestAvailableCheckpoint: oldestCheckpoint }),
+    getTransaction: async ({ digest }) => {
+      if (lookupUnavailable) throw new Error('RPC unavailable');
+      throw new TransactionError('notFound', digest);
+    },
+    connectWalletMcp: async () => ({
+      close: async () => {},
+      callTool: async ({ name }) => {
+        if (name === 'vault_spend') {
+          return { structuredContent: { transactionBytes: (submissions === 0 ? original : replacement).toString('base64') } };
+        }
+        if (name === 'estimate_gas') return {};
+        assert.equal(name, 'execute_approved_transaction');
+        submissions += 1;
+        if (submissions === 1) throw new Error('MCP request never arrived');
+        return { structuredContent: { digest: replacementDigest, confirmed: true } };
+      },
+    }),
+  });
+  const previousDir = process.env.SUI_SIGNER_STATE_DIR;
+  process.env.SUI_SIGNER_STATE_DIR = dir;
+  t.after(() => {
+    if (previousDir === undefined) delete process.env.SUI_SIGNER_STATE_DIR;
+    else process.env.SUI_SIGNER_STATE_DIR = previousDir;
+  });
+  const input = { digest: DIGEST, recipient: addr('1'), amountMist: '100000000', note: null };
+  const send = (approvalId) => plans.sendAfterTopUp(account, { ...input, approvalId });
+  await assert.rejects(send('ok'), /MCP request never arrived/);
+  epoch = 2n;
+  await assert.rejects(send('fresh'), /status is still unknown/);
+  epoch = 3n;
+  oldestCheckpoint = 11n;
+  await assert.rejects(send(null), /status is still unknown/);
+  oldestCheckpoint = 1n;
+  lookupUnavailable = true;
+  await assert.rejects(send(null), /status is still unknown/);
+  lookupUnavailable = false;
+  await assert.rejects(send(null), plans.TopUpApprovalRequired);
+  assert.equal(submissions, 1);
+  assert.equal(consumed.length, 1);
+  assert.equal((await send('fresh')).digest, replacementDigest);
+  assert.equal((await send(null)).digest, replacementDigest);
+  assert.equal(submissions, 2);
+  assert.equal(consumed.length, 2);
 });
