@@ -119,7 +119,7 @@ test('every owner action has a passkey payload, and plans and payments match wha
   ];
   for (const action of kinds) assert.match(approval.ownerApprovalPayload(action).action, /^owner-/);
   const plan = { kind: 'plan', recipient: A.toUpperCase().replace('0X', '0x'), amountMist: '5', every: 'week', count: 3, startMs: 0, depositMist: '0', recipientLabel: 'Sam', note: null };
-  assert.deepEqual(approval.ownerApprovalPayload(plan), approval.planApproval(A, '5', 3));
+  assert.deepEqual(approval.ownerApprovalPayload(plan), approval.planApproval(A, '5', 3, 'week', 0));
   assert.deepEqual(
     approval.ownerApprovalPayload({ kind: 'pay', recipient: A, recipientLabel: 'Sam', amountMist: '5', depositMist: '1', note: null }),
     approval.paymentApproval(A, '5'),
