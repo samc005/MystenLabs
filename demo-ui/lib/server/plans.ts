@@ -10,10 +10,10 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { Transaction } from "@mysten/sui/transactions";
-import { normalizeSuiAddress, toBase64 } from "@mysten/sui/utils";
+import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
+import { fromBase64, normalizeSuiAddress, toBase64 } from "@mysten/sui/utils";
 import { createSuiClient } from "@/lib/sui";
-import { MAX_PLAN_PAYMENTS } from "@/lib/plan";
+import { intervalMs, MAX_PLAN_PAYMENTS } from "@/lib/plan";
 import { contextFor, type AccountContext } from "./account-context";
 import { listAccounts } from "./accounts";
 import { labelsFor, mutate, read, saveNote, type PaymentPlan } from "./account-store";
@@ -21,8 +21,6 @@ import { friendlyRefusal } from "./chat-presenter";
 import { connectWalletMcp } from "./agent";
 import { paymentApproval, planApproval } from "@/lib/owner-approval";
 import { consumeApproval, passkeyStatus } from "./passkey";
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Same bytes the browser hashed for the passkey challenge (lib/passkey.ts hashProposal). */
 function approvalHash(payload: unknown): string {
@@ -57,10 +55,10 @@ async function ownerEvents(account: AccountContext, digest: string, name: string
 }
 
 /**
- * Records a plan from the owner's transaction. Every term comes from the chain, and the owner's
- * passkey approval must match those terms: without it the scheduler never runs the plan.
+ * Records a plan from the owner's on-chain intents. The supplied cadence must fit their
+ * deadlines, and the passkey approval must match the reconstructed schedule.
  */
-export async function registerPlan(account: AccountContext, digest: string, note: string | null, approvalId: string): Promise<PaymentPlan> {
+export async function registerPlan(account: AccountContext, digest: string, note: string | null, approvalId: string, every: "day" | "week"): Promise<PaymentPlan> {
   const created = await ownerEvents(account, digest, "SpendIntentCreated");
   if (created.length === 0) throw new Error("That transaction did not create any payment approvals on your vault.");
   if (created.length > MAX_PLAN_PAYMENTS) throw new Error("Too many payments for one plan.");
@@ -76,13 +74,15 @@ export async function registerPlan(account: AccountContext, digest: string, note
   if (intents.some((intent) => intent.recipient !== first.recipient || intent.amount !== first.amount)) {
     throw new Error("A plan pays one recipient the same amount each time.");
   }
-  const step = intents.length > 1 ? intents[1].expiry - intents[0].expiry : DAY_MS;
-  const every: "day" | "week" = step >= 7 * DAY_MS ? "week" : "day";
-  const interval = every === "week" ? 7 * DAY_MS : DAY_MS;
+  const interval = intervalMs(every);
+  if (intents.some((intent, index) => !Number.isSafeInteger(intent.expiry) || intent.expiry !== first.expiry + index * interval)) {
+    throw new Error("Payment deadlines do not match the plan cadence.");
+  }
+  const startMs = first.expiry - interval;
 
   const existing = (await read(account.accountId, "plans")).find((plan) => plan.createdDigest === digest);
   if (existing) return existing;
-  await consumeApproval(approvalId, approvalHash(planApproval(first.recipient, first.amount, intents.length)));
+  await consumeApproval(approvalId, approvalHash(planApproval(first.recipient, first.amount, intents.length, every, startMs)));
 
   return mutate(account.accountId, "plans", (plans) => {
     const existing = plans.find((plan) => plan.createdDigest === digest);
@@ -124,7 +124,8 @@ export async function recordCancellation(account: AccountContext, planId: string
 }
 
 /** Top-up payments whose passkey approval was already checked, and how far each got. */
-const topUps = new Map<string, { until: number; state: "cleared" | "submitted"; paid?: string }>();
+const topUps = new Map<string, { until: number; digest?: string; paid?: string }>();
+const activeTopUps = new Set<string>();
 
 /**
  * Sends a payment right after the owner topped up the vault. The owner's transaction only moved
@@ -144,37 +145,58 @@ export async function sendAfterTopUp(
   if (!/^[1-9A-HJ-NP-Za-km-z]{43,44}$/.test(input.digest)) throw new Error("Not a transaction digest.");
 
   const key = `${account.accountId}:${input.digest}:${recipient}:${input.amountMist}`;
-  for (const [entry, value] of topUps) if (value.until <= Date.now()) topUps.delete(entry);
-  const known = topUps.get(key);
-  if (known?.paid) return { digest: known.paid, recipient, amountMist: input.amountMist };
-  if (known?.state === "submitted") {
-    throw new Error("This payment may already have gone out. Check Recent transactions before trying again.");
-  }
-  if (!known) {
-    await consumeApproval(input.approvalId ?? "", approvalHash(paymentApproval(recipient, input.amountMist)));
-    topUps.set(key, { until: Date.now() + 10 * 60_000, state: "cleared" });
-  }
-
-  // Wait for the top-up so the vault holds the money before the payment is prepared.
-  const topUp = await createSuiClient().waitForTransaction({ digest: input.digest, timeout: 30_000 });
-  if (topUp.$kind !== "Transaction") throw new Error("The top-up failed on-chain, so nothing was sent.");
-
-  const mcp = await connectWalletMcp(account);
+  if (activeTopUps.has(key)) throw new Error("This payment is already being processed.");
+  activeTopUps.add(key);
   try {
-    const prepared = await mcp.callTool({ name: "vault_spend", arguments: { amount: formatSuiAmount(input.amountMist), to: recipient } });
-    const bytes = (prepared.structuredContent as { transactionBytes?: unknown } | undefined)?.transactionBytes;
-    if (prepared.isError || typeof bytes !== "string") {
-      const text = (prepared.content as { type: string; text?: string }[] | undefined)?.find((part) => part.type === "text")?.text ?? "";
-      throw new Error(friendlyRefusal(text, await labelsFor(account.accountId).catch(() => ({}))));
+    for (const [entry, value] of topUps) {
+      if (value.until <= Date.now() && !activeTopUps.has(entry) && !value.digest) topUps.delete(entry);
     }
-    const paid = await signAndSubmit(mcp, bytes, `topup-${randomUUID()}`, () => {
-      topUps.set(key, { ...topUps.get(key)!, state: "submitted" });
-    });
-    topUps.set(key, { ...topUps.get(key)!, paid });
-    if (input.note) await saveNote(account.accountId, paid, input.note).catch(() => undefined);
-    return { digest: paid, recipient, amountMist: input.amountMist };
+    let payment = topUps.get(key);
+    if (payment?.paid) return { digest: payment.paid, recipient, amountMist: input.amountMist };
+
+    const client = createSuiClient();
+    if (payment?.digest) {
+      const digest = payment.digest;
+      const settled = await client.waitForTransaction({ digest, timeout: 5_000 }).catch(() => null);
+      if (!settled) throw new Error(`Payment status is still unknown. Check transaction ${digest} before trying again.`);
+      if (settled.$kind === "Transaction") {
+        payment.paid = digest;
+        if (input.note) await saveNote(account.accountId, digest, input.note).catch(() => undefined);
+        return { digest, recipient, amountMist: input.amountMist };
+      }
+      // A confirmed failure is safe to retry with the original approval while it is still valid.
+      payment.digest = undefined;
+    }
+    if (!payment || payment.until <= Date.now()) {
+      await consumeApproval(input.approvalId ?? "", approvalHash(paymentApproval(recipient, input.amountMist)));
+      payment = { until: Date.now() + 10 * 60_000 };
+      topUps.set(key, payment);
+    }
+
+    const topUp = await client.waitForTransaction({ digest: input.digest, timeout: 30_000 });
+    if (topUp.$kind !== "Transaction") throw new Error("The top-up failed on-chain, so nothing was sent.");
+
+    const mcp = await connectWalletMcp(account);
+    try {
+      const prepared = await mcp.callTool({ name: "vault_spend", arguments: { amount: formatSuiAmount(input.amountMist), to: recipient } });
+      const bytes = (prepared.structuredContent as { transactionBytes?: unknown } | undefined)?.transactionBytes;
+      if (prepared.isError || typeof bytes !== "string") {
+        const text = (prepared.content as { type: string; text?: string }[] | undefined)?.find((part) => part.type === "text")?.text ?? "";
+        throw new Error(friendlyRefusal(text, await labelsFor(account.accountId).catch(() => ({}))));
+      }
+      const approvedPayment = payment;
+      const paid = await signAndSubmit(mcp, bytes, `topup-${randomUUID()}`, {
+        onSubmitting: () => { approvedPayment.digest = TransactionDataBuilder.getDigestFromBytes(fromBase64(bytes)); },
+        onRefused: () => { approvedPayment.digest = undefined; },
+      });
+      approvedPayment.paid = paid;
+      if (input.note) await saveNote(account.accountId, paid, input.note).catch(() => undefined);
+      return { digest: paid, recipient, amountMist: input.amountMist };
+    } finally {
+      await mcp.close().catch(() => undefined);
+    }
   } finally {
-    await mcp.close().catch(() => undefined);
+    activeTopUps.delete(key);
   }
 }
 
@@ -229,7 +251,7 @@ async function signAndSubmit(
   mcp: Awaited<ReturnType<typeof connectWalletMcp>>,
   bytes: string,
   id: string,
-  onSubmitting?: () => void,
+  submission?: { onSubmitting: () => void; onRefused: () => void },
 ): Promise<string> {
   const directory = process.env.SUI_SIGNER_STATE_DIR;
   if (!directory || !path.isAbsolute(directory)) throw new Error("Configure the trusted backend SUI_SIGNER_STATE_DIR.");
@@ -245,12 +267,12 @@ async function signAndSubmit(
   const temp = path.join(approvals, `${id}.tmp`);
   await writeFile(temp, JSON.stringify({ ...input, expiresAtMs: Date.now() + 30_000 }), { mode: 0o600, flag: "wx" });
   await rename(temp, path.join(approvals, `${id}.json`));
+  submission?.onSubmitting();
   const result = await mcp.callTool({ name: "execute_approved_transaction", arguments: input });
-  const confirmation = result.structuredContent as { digest?: unknown; confirmed?: unknown } | undefined;
+  const confirmation = result.structuredContent as { digest?: unknown; confirmed?: unknown; submissionStarted?: unknown } | undefined;
   if (result.isError || typeof confirmation?.digest !== "string") {
+    if (result.isError && confirmation?.submissionStarted === false) submission?.onRefused();
     const detail = (result.content as { type: string; text?: string }[] | undefined)?.find((part) => part.type === "text")?.text ?? "";
-    // A receipt in the error means it reached the chain (or might have): never invite a retry.
-    if (/digest|receipt|submitted|suiscan|explorer/i.test(detail)) onSubmitting?.();
     throw new Error(`The signer did not confirm the payment${detail ? ` (${detail.split("\n")[0].slice(0, 200)})` : ""}.`);
   }
   return confirmation.digest;

@@ -6,6 +6,7 @@
 // Payment i is due at start + i * interval and its approval expires one interval later.
 
 import { coinWithBalance, Transaction } from "@mysten/sui/transactions";
+import type { createSuiClient } from "./sui";
 
 export const MAX_PLAN_PAYMENTS = 30;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -76,4 +77,28 @@ export function buildCancelPlanTx(intentIds: string[], vault: { packageId: strin
     });
   }
   return tx;
+}
+
+/** Refresh the selected intents immediately before preparing the cancellation. */
+export async function remainingPlanIntents(
+  client: Pick<ReturnType<typeof createSuiClient>, "listDynamicFields">,
+  vaultId: string,
+  intentIds: string[],
+): Promise<string[]> {
+  const selected = new Set(intentIds);
+  const remaining = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page: Awaited<ReturnType<typeof client.listDynamicFields>> = await client.listDynamicFields({
+      parentId: vaultId,
+      cursor,
+    });
+    for (const field of page.dynamicFields) {
+      if (field.$kind === "DynamicObject" && field.name.type.endsWith("::spending_vault::SpendIntentKey") && selected.has(field.childId)) {
+        remaining.add(field.childId);
+      }
+    }
+    cursor = page.hasNextPage ? page.cursor : null;
+  } while (cursor && remaining.size < selected.size);
+  return intentIds.filter((id) => remaining.has(id));
 }

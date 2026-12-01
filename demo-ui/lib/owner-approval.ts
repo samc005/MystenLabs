@@ -10,9 +10,9 @@ export function paymentApproval(recipient: string, amountMist: string) {
   return { action: "owner-approved-payment", recipient: recipient.toLowerCase(), amountMist };
 }
 
-/** A payment plan. `every` is left out because the server infers it from the deadlines. */
-export function planApproval(recipient: string, amountMist: string, count: number) {
-  return { action: "owner-approved-plan", recipient: recipient.toLowerCase(), amountMist, count };
+/** A payment plan, including its cadence and the start time derived from the on-chain deadlines. */
+export function planApproval(recipient: string, amountMist: string, count: number, every: "day" | "week", startMs: number) {
+  return { action: "owner-approved-plan", recipient: recipient.toLowerCase(), amountMist, count, every, startMs };
 }
 
 /** A change to the vault's spending permissions from Settings. */
@@ -25,7 +25,7 @@ export function ownerApprovalPayload(action: OwnerAction): Record<string, unknow
     case "pay":
       return paymentApproval(action.recipient, action.amountMist);
     case "plan":
-      return planApproval(action.recipient, action.amountMist, action.count);
+      return planApproval(action.recipient, action.amountMist, action.count, action.every, action.startMs);
     case "deposit":
     case "withdraw":
       return { action: `owner-${action.kind}`, amountMist: action.amountMist };

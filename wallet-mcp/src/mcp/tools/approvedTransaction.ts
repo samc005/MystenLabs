@@ -45,12 +45,14 @@ export function registerApprovedTransaction(server: McpServer): void {
       inputSchema: signRequest,
     },
     async (input) => {
+      let submissionStarted = false;
       try {
         assertTestnet(resolveNetwork());
         const signature = await requestSignature(input);
         const client = createSuiClient("testnet");
         const transaction = Buffer.from(input.transactionBytes, "base64");
         const digest = TransactionDataBuilder.getDigestFromBytes(transaction);
+        submissionStarted = true;
         const submitted = await client.executeTransaction({
           transaction,
           signatures: [signature],
@@ -78,6 +80,7 @@ export function registerApprovedTransaction(server: McpServer): void {
         return {
           content: [{ type: "text", text: error instanceof Error ? error.message : "Execution failed." }],
           isError: true,
+          ...(submissionStarted ? {} : { structuredContent: { submissionStarted: false } }),
         };
       }
     },
